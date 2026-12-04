@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import dataclasses
 import hashlib
@@ -15,8 +16,10 @@ import tempfile
 import threading
 import time
 import unittest
+from email.message import Message
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import dead_air
 import dead_air_gui
@@ -25,6 +28,9 @@ from test_incidents import config as incident_config, observation, silence
 
 
 ROOT = Path(__file__).parents[1]
+OPERATOR = "offline-fixture-only-credential"
+AUTH = "Basic " + base64.b64encode(("operator:" + OPERATOR).encode()).decode()
+PASSWORD_ENV = {dead_air_gui.OPERATOR_PASSWORD_ENV: OPERATOR}
 DESTINATIONS = """
 [[destinations]]
 id = "ops-ntfy"
@@ -47,6 +53,78 @@ class PackageResourceTests(unittest.TestCase):
                                  packaged.joinpath("brand", name).read_bytes())
 
 
+class OperatorBoundaryTests(unittest.TestCase):
+    def handler(self, path, *, authorization=None, token=None):
+        handler = object.__new__(dead_air_gui.Handler)
+        handler.server = SimpleNamespace(
+            server_port=47824, operator_credential=AUTH.split()[1].encode(),
+            auth_realm="fixture", token="fixture-control-token", config_path=Path("fixture.toml"),
+        )
+        handler.headers = Message()
+        handler.headers["Host"] = "127.0.0.1:47824"
+        if authorization is not None:
+            handler.headers["Authorization"] = authorization
+        if token is not None:
+            handler.headers["X-Token"] = token
+        handler.headers["Content-Length"] = "2"
+        handler.path = path
+        handler.rfile = Mock()
+        handler.rfile.read.return_value = b"{}"
+        handler._json = Mock()
+        handler._send = Mock()
+        return handler
+
+    def test_private_reads_and_control_require_independent_credentials(self):
+        with (patch.object(dead_air_gui, "snapshot") as snapshot,
+              patch.object(dead_air_gui, "package_files") as files,
+              patch.object(dead_air_gui, "send_test_alerts", return_value=(200, {})) as action):
+            for path in ("/", "/api/state"):
+                handler = self.handler(path)
+                handler.do_GET()
+                self.assertEqual(handler._json.call_args.args[0], 401)
+            snapshot.assert_not_called()
+            files.assert_not_called()
+            handler = self.handler("/api/test-alerts", token="fixture-control-token")
+            handler.do_POST()
+            self.assertEqual(handler._json.call_args.args[0], 401)
+            handler.rfile.read.assert_not_called()
+            action.assert_not_called()
+            handler = self.handler("/api/test-alerts", authorization=AUTH, token="wrong")
+            handler.do_POST()
+            self.assertEqual(handler._json.call_args.args[0], 403)
+            action.assert_not_called()
+            handler = self.handler("/api/test-alerts", authorization=AUTH, token="fixture-control-token")
+            handler.do_POST()
+            self.assertEqual(handler._json.call_args.args[0], 200)
+            action.assert_called_once_with(Path("fixture.toml"))
+
+    def test_authorized_page_injects_only_control_token_and_ping_remains_public(self):
+        with patch.object(dead_air_gui, "package_files") as files:
+            files.return_value.joinpath.return_value.read_bytes.return_value = b"__TOKEN__"
+            handler = self.handler("/", authorization=AUTH)
+            handler.do_GET()
+            self.assertEqual(handler._send.call_args.args, (200, "text/html; charset=utf-8", b"fixture-control-token"))
+            ping = self.handler("/api/ping")
+            ping.do_GET()
+            ping._json.assert_called_once_with(200, {"app": "dead-air"})
+
+    def test_a_401_challenges_the_browser_without_disclosing_credentials(self):
+        handler = self.handler("/")
+        handler.send_response, handler.send_header, handler.end_headers = Mock(), Mock(), Mock()
+        handler.wfile = io.BytesIO()
+        dead_air_gui.Handler._send(handler, 401, "application/json", b"{}")
+        handler.send_header.assert_any_call("WWW-Authenticate", 'Basic realm="Dead Air fixture"')
+
+    def test_noninteractive_start_without_password_fails_and_configured_password_is_consumed(self):
+        with (patch.dict(os.environ, {}, clear=True), patch.object(dead_air_gui.sys, "stdin", None),
+              patch.object(dead_air_gui, "make_server") as listener, contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(dead_air_gui.serve("fixture.toml", open_browser=False), 3)
+            listener.assert_not_called()
+            with patch.dict(os.environ, PASSWORD_ENV):
+                self.assertEqual(dead_air_gui._load_operator_password(), OPERATOR)
+                self.assertNotIn(dead_air_gui.OPERATOR_PASSWORD_ENV, os.environ)
+
+
 class GuiTestCase(unittest.TestCase):
     """A real server on 127.0.0.1:0 over a temp config copied from the example. Nothing leaves the machine."""
 
@@ -65,7 +143,7 @@ class GuiTestCase(unittest.TestCase):
             if self.destinations:
                 text += DESTINATIONS
             self.config.write_text(text, encoding="utf-8")
-        self.server = dead_air_gui.make_server(self.config, 0)
+        self.server = dead_air_gui.make_server(self.config, 0, operator_password=OPERATOR)
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
         self.assertTrue(self.server.daemon_threads)
         self.port = self.server.server_port
@@ -79,7 +157,7 @@ class GuiTestCase(unittest.TestCase):
     def request(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
-            connection.request(method, path, body=body, headers=headers or {})
+            connection.request(method, path, body=body, headers={"Authorization": AUTH, **(headers or {})})
             response = connection.getresponse()
             return response.status, response, response.read()
         finally:
@@ -518,7 +596,7 @@ class WatcherTests(GuiTestCase):
         self.assertIsNone(self.server.child.poll())
 
     def _idle_server(self, idle_s):
-        server = dead_air_gui.make_server(self.config, 0, idle_s)
+        server = dead_air_gui.make_server(self.config, 0, idle_s, operator_password=OPERATOR)
         serving = threading.Thread(target=server.serve_forever, daemon=True)
         serving.start()
         threading.Thread(target=dead_air_gui._idle_loop, args=(server,), daemon=True).start()
@@ -545,12 +623,13 @@ class WatcherTests(GuiTestCase):
 
 
 class InstanceTests(GuiTestCase):
-    def test_a_second_instance_opens_the_page_of_the_first_and_exits_0(self):
+    def test_a_second_instance_does_not_open_an_unverified_listener(self):
         out = io.StringIO()
-        with patch.object(dead_air_gui.webbrowser, "open") as opener, contextlib.redirect_stdout(out):
-            self.assertEqual(dead_air_gui.serve(self.config, self.port, True), 0)
-        opener.assert_called_once_with(f"http://127.0.0.1:{self.port}/")
-        self.assertIn(f"DEAD AIR GUI: http://127.0.0.1:{self.port}/", out.getvalue())
+        with (patch.dict(os.environ, PASSWORD_ENV), patch.object(dead_air_gui.webbrowser, "open") as opener,
+              contextlib.redirect_stdout(out)):
+            self.assertEqual(dead_air_gui.serve(self.config, self.port, True), 2)
+        opener.assert_not_called()
+        self.assertIn("is in use", out.getvalue())
 
     def test_a_foreign_listener_on_the_port_exits_2_with_a_message(self):
         import socket
@@ -558,10 +637,11 @@ class InstanceTests(GuiTestCase):
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
             out = io.StringIO()
-            with patch.object(dead_air_gui.webbrowser, "open") as opener, contextlib.redirect_stdout(out):
+            with (patch.dict(os.environ, PASSWORD_ENV), patch.object(dead_air_gui.webbrowser, "open") as opener,
+                  contextlib.redirect_stdout(out)):
                 self.assertEqual(dead_air_gui.serve(self.config, listener.getsockname()[1], True), 2)
         opener.assert_not_called()
-        self.assertIn("in use by another program", out.getvalue())
+        self.assertIn("is in use", out.getvalue())
 
     def test_the_default_port_and_the_watch_flag_reach_serve(self):
         with patch.object(dead_air_gui, "serve", return_value=0) as served:
@@ -571,7 +651,8 @@ class InstanceTests(GuiTestCase):
         self.assertEqual(served.call_args_list[1].args, ("x.toml", 47824, True, False))
 
     def test_serve_with_watch_starts_the_watcher_and_stops_it_on_exit(self):
-        with patch.object(dead_air_gui.ThreadingHTTPServer, "serve_forever", side_effect=KeyboardInterrupt), \
+        with patch.dict(os.environ, PASSWORD_ENV), \
+                patch.object(dead_air_gui.ThreadingHTTPServer, "serve_forever", side_effect=KeyboardInterrupt), \
                 patch.object(dead_air_gui, "start_watch", return_value=(200, {"ok": True})) as started, \
                 patch.object(dead_air_gui, "stop_watch") as stopped, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(dead_air_gui.serve(self.config, 0, False, True), 0)
@@ -582,7 +663,8 @@ class InstanceTests(GuiTestCase):
 class ServeTests(unittest.TestCase):
     def test_interrupt_exits_zero_prints_the_url_and_opens_the_browser_only_when_asked(self):
         for open_browser in (True, False):
-            with patch.object(dead_air_gui.ThreadingHTTPServer, "serve_forever", side_effect=KeyboardInterrupt), \
+            with patch.dict(os.environ, PASSWORD_ENV), \
+                patch.object(dead_air_gui.ThreadingHTTPServer, "serve_forever", side_effect=KeyboardInterrupt), \
                     patch.object(dead_air_gui.webbrowser, "open") as opener, \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(dead_air_gui.serve("missing.toml", 0, open_browser), 0)
@@ -597,14 +679,14 @@ class CommandTests(unittest.TestCase):
             config.write_text(EXAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
             process = subprocess.Popen(
                 [sys.executable, "dead_air.py", "gui", "--config", str(config), "--no-browser", "--port", "0"],
-                cwd=ROOT, stdout=subprocess.PIPE, text=True,
+                cwd=ROOT, stdout=subprocess.PIPE, text=True, env={**os.environ, **PASSWORD_ENV},
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
             try:
                 line = process.stdout.readline().strip()
                 match = re.fullmatch(r"DEAD AIR GUI: http://127\.0\.0\.1:(\d+)/", line)
                 self.assertIsNotNone(match, line)
                 connection = http.client.HTTPConnection("127.0.0.1", int(match.group(1)), timeout=10)
-                connection.request("GET", "/")
+                connection.request("GET", "/", headers={"Authorization": AUTH})
                 self.assertEqual(connection.getresponse().status, 200)
                 connection.close()
                 if os.name != "nt":  # Windows delivers Ctrl+C only to a console, so only POSIX can send it here
@@ -618,7 +700,7 @@ class CommandTests(unittest.TestCase):
 
     def test_a_port_that_cannot_be_bound_exits_3_with_a_message(self):
         result = subprocess.run([sys.executable, "dead_air.py", "gui", "--no-browser", "--port", "70000"],
-                                cwd=ROOT, capture_output=True, text=True, timeout=30)
+                                cwd=ROOT, capture_output=True, text=True, timeout=30, env={**os.environ, **PASSWORD_ENV})
         self.assertEqual(result.returncode, 3)
         self.assertIn('"ok": false', result.stdout)
 

@@ -17,7 +17,7 @@ DEAD AIR is a bounded observer for streams you own or are authorized to monitor.
 
 Use sustained samples and positive recovery before treating a source as restored. A missing or inconclusive sample remains **UNKNOWN**, not **LIVE**. When only a provider thumbnail is available, the result is degraded: a thumbnail cannot establish that the actual stream picture is moving.
 
-Remote captures include a 100 ms acquisition prefix followed by the configured full common measurement duration. Startup after that prefix, or missing or gapped decoded content in the measurement window, remains **UNKNOWN**.
+Remote FFmpeg sampling is disabled. Direct probes and the provider resolver can still supply off-air evidence. When they resolve successfully, media health remains **UNKNOWN** with `REMOTE_CAPTURE_POLICY_UNAVAILABLE`, or **DEGRADED** when configured thumbnail fallback supplies limited evidence.
 
 The command line offers:
 
@@ -77,7 +77,9 @@ notifications disabled. Configure a destination explicitly if you want alerts.
 
 ## Local GUI
 
-Run `dead-air gui --config dead-air.toml` from the environment's script directory, or `python dead_air.py gui --config dead-air.toml` from a checkout. It binds to 127.0.0.1 (port 47824 by default); `--port N`, `--no-browser`, and `--watch` adjust startup. The page validates each new stream with the same config loader, shows persisted status without writing state, and sends a test alert only after that button is pressed. Start and stop control only the watcher child owned by this page. Host and Origin checks and a per-run token protect local actions. Closing the browser tab does not stop a running watcher; use Stop or Quit.
+Run `dead-air gui --config dead-air.toml` from the environment's script directory, or `python dead_air.py gui --config dead-air.toml` from a checkout. It binds to 127.0.0.1 (port 47824 by default); `--port N`, `--no-browser`, and `--watch` adjust startup. The page validates each new stream with the same config loader, shows persisted status without writing state, and sends a test alert only after that button is pressed. Start and stop control only the watcher child owned by this page. Host and Origin checks and a per-run token protect local actions after operator sign-in. Closing the browser tab does not stop a running watcher; use Stop or Quit.
+
+Generate a fresh random password of 24–128 printable ASCII characters without spaces before launch. Enter it at the no-echo terminal prompt, then use username **operator** and that password in the browser sign-in dialog. For noninteractive launch, supply it through the launching process’s protected environment variable `DEAD_AIR_GUI_PASSWORD`. The dashboard removes it from the environment before launching children. Avoid placing it in command arguments, URLs, or logs. Existing launchers without a terminal or a configured password must provision one before they can start the dashboard. A second launch on an occupied port will report the conflict. Reopen the known dashboard from your existing browser or choose another port.
 
 `install.cmd` or `bash install.sh` creates a virtual environment and a local launcher after a dry run (`install.cmd /dry-run` or `bash install.sh --dry-run`). They do not install Python or FFmpeg.
 
@@ -125,10 +127,10 @@ Do not infer a platform's latest CI result from this description.
 ## Privacy and safety
 
 - The core observer needs no stream account or provider API key. Optional notification destinations may need secrets; supply those through environment variables, never in the TOML file, source control, or a support log.
-- Public targets are the default. Private and loopback targets are denied unless the operator explicitly opts in and names the exact allowed targets. Python HTTPS verifies certificates and hostnames; HTTPS media capture explicitly enables FFmpeg peer verification. FFmpeg hostname checking depends on its TLS backend; qualify the installed build and nested source path.
-- This is not a hostile-URL sandbox. It trusts operator-owned configuration and local tool paths. Do not feed it untrusted URLs or configurations. HTTP uses bounded DNS workers and connects to checked addresses. FFmpeg resolves media, nested playlists and redirects separately; those requests are not pinned by the Python transport.
+- The Python HTTP transport defaults to public targets, pins checked addresses and verifies HTTPS certificates and hostnames. A private or loopback probe requires both `allow_private = true` and an exact target in `network.private_allowlist`. Those settings continue to govern Python probes and do not enable native media capture.
+- Upgrading requires no TOML changes. Installations that relied on live silence or freeze detection will lose those signals until a qualified egress policy can enforce permitted destinations for every native DNS lookup, redirect and nested media read. Use direct off-air probes and configured thumbnail fallback for the evidence they can supply. Keep configuration and local tool paths under operator control.
 - Process cleanup has platform limits. On Windows, stopping a direct child does not provide a general guarantee that every descendant process is contained or stopped.
-- Local state and event evidence persist across cycles. Protect that directory as operational data; it reveals stream IDs and monitoring history. Temporary captures and operational process arguments may contain private source information.
+- Local state and event evidence persist across cycles. Protect that directory as operational data. It reveals stream IDs and monitoring history, and operational process arguments may contain private source information.
 - Notifications use stable event IDs and at most three delivery attempts, scheduled at 0, 30, and 120 seconds. Delivery is at-least-once: a receiver may accept a message before a connection fails, so a retry can duplicate it. SMTP acceptance or webhook success is protocol evidence, not proof a person read an alert.
 - This tool does not take over streams, restart encoders, change broadcast scenes, or operate OBS.
 

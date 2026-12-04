@@ -39,9 +39,6 @@ def probe_json(*, audio_s=2.0, audio_start=0.0, video_s=2.0, video_gap=None,
 
 
 PROBE_AV = probe_json()
-PROBE_CAPTURE_OFFSET_AV = probe_json(
-    audio_start=0.1, video_s=2.1, format_duration_s=2.1,
-)
 PROBE_VIDEO = probe_json(include_audio=False)
 PROBE_AUDIO = probe_json(include_video=False)
 PROGRESS_2S = "frame=20\nout_time_us=2000000\nprogress=end\n"
@@ -339,28 +336,39 @@ class ProcessAndPolicyTests(unittest.TestCase):
         self.assertIn("--no-plugin-dirs", argv)
         self.assertNotIn("--cookies", argv)
 
-    def test_remote_capture_protocol_options_precede_each_input_without_file(self):
-        media = dead_air.ResolvedMedia((
-            dead_air.MediaInput("video", "https://cdn.invalid/video"),
-            dead_air.MediaInput("audio", "https://cdn.invalid/audio"),
-        ))
-        argv = dead_air.build_capture_argv(
-            media, self.config.streams[0], self.config, Path("sample.mkv"),
-        )
-        self.assertNotIn("file", dead_air.INPUT_PROTOCOLS.split(","))
-        input_indexes = [i for i, value in enumerate(argv) if value == "-i"]
-        self.assertEqual(len(input_indexes), 2)
-        for index in input_indexes:
-            self.assertEqual(argv[index - 6:index], [
-                "-protocol_whitelist", dead_air.INPUT_PROTOCOLS,
-                "-tls_verify", "1",
-                "-rw_timeout", "10000000",
-            ])
+    def test_direct_media_probe_cannot_start_native_capture(self):
+        for allow_private, address in ((False, "93.184.216.34"), (True, "10.0.0.8")):
+            with self.subTest(allow_private=allow_private):
+                stream = dataclasses.replace(
+                    self.config.streams[0], url="https://source.invalid/index.m3u8",
+                    allow_private=allow_private, thumbnail_enabled=False,
+                )
+                network = dataclasses.replace(
+                    self.config.network, private_allowlist=("source.invalid:443", "media.invalid:443"),
+                )
+                config = dataclasses.replace(self.config, network=network, streams=(stream,))
+                transport_calls = []
 
-    def test_fake_resolver_and_capture_run_without_external_transport(self):
+                def transport(url, **kwargs):
+                    transport_calls.append((url, kwargs["allow_private"]))
+                    return dead_air.HttpResult(
+                        200, "https://media.invalid/index.m3u8", "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXTINF:2,\nsegment.ts\n",
+                    )
+
+                result = dead_air.observe_stream(
+                    config, stream, transport=transport,
+                    address_resolver=lambda _host, _port: [address],
+                    runner=lambda *_args, **_kwargs: self.fail("native capture must stay disabled"),
+                )
+                self.assertEqual(result.status, "UNKNOWN")
+                self.assertEqual(result.reason_codes, ("REMOTE_CAPTURE_POLICY_UNAVAILABLE",))
+                self.assertEqual(transport_calls, [(stream.url, allow_private)])
+
+    def test_resolver_media_cannot_start_native_capture(self):
         stream = dataclasses.replace(
             self.config.streams[0], source="youtube",
-            url="https://www.youtube.com/watch?v=fixture-id",
+            url="https://www.youtube.com/watch?v=fixture-id", thumbnail_enabled=False,
         )
         config = dataclasses.replace(self.config, streams=(stream,))
         calls = []
@@ -369,32 +377,20 @@ class ProcessAndPolicyTests(unittest.TestCase):
             "formats": [{"url": "https://cdn.invalid/media", "vcodec": "avc1", "acodec": "aac", "height": 360}],
         })
 
-        def runner(argv, timeout, **kwargs):
+        def runner(argv, _timeout, **_kwargs):
+            self.assertEqual(argv[0], "yt-dlp")
             calls.append(argv)
-            if argv[0] == "yt-dlp":
-                return dead_air.ChildResult(resolver_json, "", 0)
-            if "-show_entries" in argv:
-                return dead_air.ChildResult(PROBE_CAPTURE_OFFSET_AV, "", 0)
-            if "-f" in argv and "matroska" in argv:
-                Path(argv[-1]).write_bytes(b"bounded sample")
-                return dead_air.ChildResult("", "", 0)
-            return dead_air.ChildResult(PROGRESS_2S, "", 0)
-
-        def unexpected_transport(*_args, **_kwargs):
-            raise AssertionError("YouTube path must use the injected resolver, not Python HTTP")
+            return dead_air.ChildResult(resolver_json, "", 0)
 
         result = dead_air.observe_stream(
             config, stream, runner=runner,
             address_resolver=lambda _host, _port: ["93.184.216.34"],
-            transport=unexpected_transport,
+            transport=lambda *_args, **_kwargs: self.fail("unexpected Python HTTP read"),
         )
-        self.assertEqual(result.status, "HEALTHY")
-        self.assertEqual(len(calls), 5)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertEqual(result.reason_codes, ("REMOTE_CAPTURE_POLICY_UNAVAILABLE",))
+        self.assertEqual(len(calls), 1)
         self.assertIn("--no-remote-components", calls[0])
-        capture = next(argv for argv in calls if "-rw_timeout" in argv)
-        self.assertIn("-threads", capture)
-        self.assertIn("1", capture)
-        self.assertIn("-protocol_whitelist", capture)
 
     def test_resolver_unknown_uses_one_validated_youtube_thumbnail_fallback(self):
         stream = dataclasses.replace(
@@ -513,18 +509,12 @@ class ProcessAndPolicyTests(unittest.TestCase):
             thumbnail_url="https://images.invalid/thumb.png",
         )
         config = dataclasses.replace(self.config, streams=(stream,))
-        calls = []
-        def runner(argv, timeout, **kwargs):
-            calls.append(argv)
-            if "-f" in argv and "matroska" in argv:
-                return dead_air.ChildResult("", "", 0)  # no sample file: force honest fallback
-            return dead_air.ChildResult("", "", 1)
         def transport(url, **kwargs):
             if url == stream.url:
                 return dead_air.HttpResult(200, url, "video/mp2t", b"prefix")
             return dead_air.HttpResult(200, url, "image/png", b"synthetic-thumbnail")
         result = dead_air.observe_stream(
-            config, stream, runner=runner,
+            config, stream, runner=lambda *_args, **_kwargs: self.fail("unexpected media child"),
             address_resolver=lambda _host, _port: ["93.184.216.34"],
             thumbnail_history={}, transport=transport,
         )
@@ -532,7 +522,6 @@ class ProcessAndPolicyTests(unittest.TestCase):
         self.assertEqual(result.video.status, "DEGRADED")
         self.assertEqual(result.audio.status, "UNKNOWN")
         self.assertIn("FULL_MEDIA_UNVERIFIED", result.reason_codes)
-        self.assertTrue(calls)
 
     def test_youtube_thumbnail_fallback_uses_validated_id_without_configured_url(self):
         stream = dataclasses.replace(
@@ -563,22 +552,18 @@ class ProcessAndPolicyTests(unittest.TestCase):
         )
         config = dataclasses.replace(self.config, streams=(stream,))
         history = {}
-        def runner(argv, timeout, **kwargs):
-            if "-f" in argv and "matroska" in argv:
-                return dead_air.ChildResult("", "", 0)
-            return dead_air.ChildResult("", "", 1)
         def transport(url, **kwargs):
             if url == stream.url:
                 return dead_air.HttpResult(200, url, "video/mp2t", b"prefix")
             return dead_air.HttpResult(200, url, "image/png", b"unchanged")
         with patch.object(dead_air.time, "monotonic", side_effect=[1000.0, 1061.0]):
             first = dead_air.observe_stream(
-                config, stream, runner=runner,
+                config, stream, runner=lambda *_args, **_kwargs: self.fail("unexpected media child"),
                 address_resolver=lambda _host, _port: ["93.184.216.34"],
                 thumbnail_history=history, transport=transport,
             )
             second = dead_air.observe_stream(
-                config, stream, runner=runner,
+                config, stream, runner=lambda *_args, **_kwargs: self.fail("unexpected media child"),
                 address_resolver=lambda _host, _port: ["93.184.216.34"],
                 thumbnail_history=history, transport=transport,
             )

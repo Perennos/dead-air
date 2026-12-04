@@ -7,7 +7,9 @@ a test alert only when the user clicks the button. It does not run checks; `watc
 
 from __future__ import annotations
 
+import base64
 import errno
+import getpass
 import hmac
 from importlib.resources import files as package_files
 import json
@@ -23,7 +25,7 @@ import threading
 import time
 import tomllib
 import urllib.parse
-import urllib.request
+import warnings
 import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +45,7 @@ PAGES = {
 }
 BRAND = frozenset({"mark.svg", "mark-dead.svg", "favicon.svg"})
 DEFAULT_PORT = 47824
+OPERATOR_PASSWORD_ENV = "DEAD_AIR_GUI_PASSWORD"
 IDLE_S = 30 * 60
 SECURITY_HEADERS = (
     ("Content-Security-Policy",
@@ -327,6 +330,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, content_type: str, body: bytes) -> None:
         self.send_response(status)
+        if status == 401:
+            self.send_header("WWW-Authenticate", f'Basic realm="Dead Air {self.server.auth_realm}"')
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -343,13 +348,25 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         return origin is None or origin.lower() in {f"http://{n}:{self.server.server_port}" for n in LOCAL_NAMES}
 
+    def _operator_authenticated(self) -> bool:
+        headers = self.headers.get_all("Authorization", [])
+        if len(headers) != 1:
+            return False
+        scheme, _, credential = headers[0].partition(" ")
+        return scheme.lower() == "basic" and hmac.compare_digest(
+            credential.strip().encode("utf-8", "replace"), self.server.operator_credential)
+
     def do_GET(self) -> None:
-        self.server.last_request = time.monotonic()
         if not self._host_ok():
             return self._json(421, {"error": "unexpected Host"})
         path = urllib.parse.urlsplit(self.path).path
         if path == "/api/ping":
             return self._json(200, {"app": "dead-air"})
+        if not self._origin_ok():
+            return self._json(403, {"error": "forbidden"})
+        if not self._operator_authenticated():
+            return self._json(401, {"error": "operator sign-in required"})
+        self.server.last_request = time.monotonic()
         if path == "/api/state":
             return self._json(200, dict(snapshot(self.server.config_path), watcher=watcher_info(self.server)))
         if path in PAGES:
@@ -368,8 +385,17 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, content_type, body)
 
     def do_POST(self) -> None:
-        self.server.last_request = time.monotonic()
         self.close_connection = True
+        if not self._host_ok():
+            return self._json(421, {"error": "unexpected Host"})
+        if not self._origin_ok():
+            return self._json(403, {"error": "forbidden"})
+        if not self._operator_authenticated():
+            return self._json(401, {"error": "operator sign-in required"})
+        supplied = (self.headers.get("X-Token") or "").encode("utf-8", "replace")
+        if not hmac.compare_digest(supplied, self.server.token.encode("ascii")):
+            return self._json(403, {"error": "forbidden"})
+        self.server.last_request = time.monotonic()
         try:
             length = int(self.headers.get("Content-Length", ""))
             if length < 0:
@@ -383,11 +409,6 @@ class Handler(BaseHTTPRequestHandler):
                 extra -= len(chunk)
         except OSError:
             return
-        if not self._host_ok():
-            return self._json(421, {"error": "unexpected Host"})
-        supplied = (self.headers.get("X-Token") or "").encode("utf-8", "replace")
-        if not self._origin_ok() or not hmac.compare_digest(supplied, self.server.token.encode("ascii")):
-            return self._json(403, {"error": "forbidden"})
         if length > MAX_BODY:
             return self._json(413, {"error": "request body too large"})
         path = urllib.parse.urlsplit(self.path).path
@@ -422,38 +443,51 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status, payload)
 
 
-def make_server(config_path: str | os.PathLike[str], port: int = DEFAULT_PORT, idle_s: float = IDLE_S) -> Server:
+def _operator_password_valid(password: str) -> bool:
+    return re.fullmatch(r"[!-~]{24,128}", password) is not None
+
+
+def make_server(config_path: str | os.PathLike[str], port: int = DEFAULT_PORT, idle_s: float = IDLE_S,
+                *, operator_password: str) -> Server:
+    if not _operator_password_valid(operator_password):
+        raise ValueError("operator password must be 24–128 printable ASCII characters without spaces")
     server = Server(("127.0.0.1", port), Handler)
+    server.operator_credential = base64.b64encode(b"operator:" + operator_password.encode("ascii"))
+    server.auth_realm = secrets.token_hex(8)
     server.token = secrets.token_urlsafe(32)
     server.config_path = Path(config_path).absolute()
     server.idle_s, server.last_request, server.done = idle_s, time.monotonic(), threading.Event()
     return server
 
 
-def _already_running(port: int, open_browser: bool) -> int:
-    """The port is taken: if it is another Dead Air, open its page; otherwise say so."""
-    url = f"http://127.0.0.1:{port}/"
-    try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url + "api/ping", timeout=2) as reply:
-            ours = json.loads(reply.read(1024)).get("app") == "dead-air"
-    except (OSError, ValueError, AttributeError):
-        ours = False
-    if not ours:
-        print(json.dumps({"ok": False, "error": f"port {port} is in use by another program; use --port N"}))
-        return 2
-    print(f"DEAD AIR GUI: {url}", flush=True)
-    if open_browser:
-        webbrowser.open(url)
-    return 0
+def _load_operator_password() -> str:
+    # Keep deployment credentials out of the watcher and browser child environments.
+    password = os.environ.pop(OPERATOR_PASSWORD_ENV, None)
+    if password is None and sys.stdin is not None and sys.stdin.isatty():
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                password = getpass.getpass("Dead Air operator password (24–128 random ASCII characters): ")
+            except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
+                password = None
+    if password is None or not _operator_password_valid(password):
+        raise ValueError("set a 24–128 character operator password in a terminal or via " + OPERATOR_PASSWORD_ENV)
+    return password
 
 
 def serve(config_path: str | os.PathLike[str], port: int = DEFAULT_PORT, open_browser: bool = True,
           watch: bool = False, idle_s: float = IDLE_S) -> int:
     try:
-        server = make_server(config_path, port, idle_s)
+        password = _load_operator_password()
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
+        return 3
+    try:
+        server = make_server(config_path, port, idle_s, operator_password=password)
     except (OSError, OverflowError) as exc:
         if isinstance(exc, OSError) and exc.errno in (errno.EADDRINUSE, 10048):
-            return _already_running(port, open_browser)
+            print(json.dumps({"ok": False, "error": f"port {port} is in use; use --port N or reopen your running dashboard"}))
+            return 2
         print(json.dumps({"ok": False, "error": f"cannot listen on 127.0.0.1:{port} ({type(exc).__name__})"}))
         return 3
     url = f"http://127.0.0.1:{server.server_port}/"

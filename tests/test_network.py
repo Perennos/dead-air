@@ -533,14 +533,9 @@ class NativeNetworkIntegrationTests(unittest.TestCase):
         self.addCleanup(recorder.cleanup_owned)
         return recorder
 
-    def test_a_real_hls_incident_https_retry_and_recovery(self):
-        playlists = {
-            mode: self.fixtures[mode]["files"][f"/{mode}/index.m3u8"][0]
-            for mode in ("normal", "bad")
-        }
-        media = self._own_http("media", files=self.fixture_files, playlists=playlists)
+    def test_a_local_hls_incident_https_retry_and_recovery(self):
         collector = self._own_http("collector", tls_context=self._test_tls_context())
-        network = self._base_network(media.port, collector.port)
+        network = self._base_network(collector.port)
         endpoint_name = "DEAD_AIR_TEST_ENDPOINT"
         endpoint = f"https://127.0.0.1:{collector.port}/alert"
         destination = dead_air.DestinationConfig(
@@ -556,7 +551,7 @@ class NativeNetworkIntegrationTests(unittest.TestCase):
         )
         tools = dataclasses.replace(base.tools, ffmpeg=self.ffmpeg, ffprobe=self.ffprobe)
         stream = dataclasses.replace(
-            base.streams[0], url=f"http://127.0.0.1:{media.port}/current/index.m3u8",
+            base.streams[0], url="https://media.invalid/index.m3u8",
             source="direct", expected_live=True, expect_audio=True, expect_video=True,
             detect_freeze=True, freeze_noise=0.001, freeze_window_s=1,
             silence_db=-50, silence_window_s=1, min_bad_samples=2,
@@ -593,8 +588,12 @@ class NativeNetworkIntegrationTests(unittest.TestCase):
         with mock.patch.object(dead_air, "_send_destination_bounded", real_recorded_send):
             with dead_air.IncidentStore(state_path) as store:
                 for mode, (now_wall, now_mono) in zip(modes, timestamps):
-                    media.set_mode(mode)
-                    batch = dead_air.check_cycle(config)
+                    playlist = self.fixtures[mode]["directory"] / "index.m3u8"
+                    batch = dead_air.check_cycle(
+                        config, observer=lambda cfg, stream: dead_air.inspect_sample(
+                            playlist, stream, cfg, window_offset_s=dead_air.CAPTURE_STARTUP_S,
+                        ),
+                    )
                     self.assertEqual(len(batch), 1)
                     cycle_index = len(observations) + 1
                     diagnostic = json.dumps(
@@ -774,20 +773,17 @@ class NativeNetworkIntegrationTests(unittest.TestCase):
         self.assertLessEqual(media.request_count, _MAX_REQUESTS)
         self.assertLessEqual(second.request_count, _MAX_REQUESTS)
 
-    def test_https_media_capture_rejects_an_untrusted_certificate(self):
+    def test_https_media_probe_rejects_an_untrusted_certificate(self):
         media = self._own_http("media", files=self.fixture_files, tls_context=self._test_tls_context())
         network = self._base_network(media.port)
         url = f"https://127.0.0.1:{media.port}/normal/index.m3u8"
         config, stream = self._direct_stream(url, network)
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "capture.mkv"
-            argv = dead_air.build_capture_argv(
-                dead_air.ResolvedMedia((dead_air.MediaInput("muxed", url),)), stream, config, output,
-            )
-            result = dead_air.run_bounded(argv, 3, max_output_bytes=8192)
-        self.assertNotEqual(result.returncode, 0, "FFmpeg accepted an untrusted TLS certificate")
-        self.assertIn("certificate", result.stderr.lower())
-        self.assertTrue(result.cleanup_complete)
+        result = dead_air.observe_stream(
+            config, stream, runner=lambda *_args, **_kwargs: self.fail("unexpected media child"),
+        )
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertEqual(result.reason_codes, ("HTTP_REQUEST_FAILED",))
+        self.assertEqual(media.request_count, 0)
 
     def test_c_https_and_smtp_children_stop_at_deadline(self):
         collector = self._own_http("collector", tls_context=self._test_tls_context())
