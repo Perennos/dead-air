@@ -43,22 +43,25 @@ def main():
         )
         assert imported.returncode == 0 and imported.stdout.strip() == "0.2.0", imported.stderr
         gui_probe = """
+import base64
 import http.client
 import threading
 from pathlib import Path
 import dead_air_gui
 
-server = dead_air_gui.make_server(Path('missing.toml'), 0)
+password = 'package-fixture-only-credential'
+auth = {'Authorization': 'Basic ' + base64.b64encode(('operator:' + password).encode()).decode()}
+server = dead_air_gui.make_server(Path('missing.toml'), 0, operator_password=password)
 thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
 try:
     connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
-    connection.request('GET', '/')
+    connection.request('GET', '/', headers=auth)
     page = connection.getresponse()
     assert page.status == 200 and b'__TOKEN__' not in page.read()
     connection.close()
     connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
-    connection.request('GET', '/brand/mark.svg')
+    connection.request('GET', '/brand/mark.svg', headers=auth)
     logo = connection.getresponse()
     assert logo.status == 200 and b'<svg' in logo.read()
     connection.close()
