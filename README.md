@@ -17,7 +17,7 @@ DEAD AIR is a bounded observer for streams you own or are authorized to monitor.
 
 Use sustained samples and positive recovery before treating a source as restored. A missing or inconclusive sample remains **UNKNOWN**, not **LIVE**. When only a provider thumbnail is available, the result is degraded: a thumbnail cannot establish that the actual stream picture is moving.
 
-Remote captures include a 100 ms acquisition prefix followed by the configured full common measurement duration. Startup after that prefix, or missing or gapped decoded content in the measurement window, remains **UNKNOWN**.
+Remote FFmpeg sampling is disabled. Direct probes and the provider resolver can still supply off-air evidence. When they resolve successfully, media health remains **UNKNOWN** with `REMOTE_CAPTURE_POLICY_UNAVAILABLE`, or **DEGRADED** when configured thumbnail fallback supplies limited evidence.
 
 The command line offers:
 
@@ -125,10 +125,10 @@ Do not infer a platform's latest CI result from this description.
 ## Privacy and safety
 
 - The core observer needs no stream account or provider API key. Optional notification destinations may need secrets; supply those through environment variables, never in the TOML file, source control, or a support log.
-- Public targets are the default. Private and loopback targets are denied unless the operator explicitly opts in and names the exact allowed targets. Python HTTPS verifies certificates and hostnames; HTTPS media capture explicitly enables FFmpeg peer verification. FFmpeg hostname checking depends on its TLS backend; qualify the installed build and nested source path.
-- This is not a hostile-URL sandbox. It trusts operator-owned configuration and local tool paths. Do not feed it untrusted URLs or configurations. HTTP uses bounded DNS workers and connects to checked addresses. FFmpeg resolves media, nested playlists and redirects separately; those requests are not pinned by the Python transport.
+- The Python HTTP transport defaults to public targets, pins checked addresses and verifies HTTPS certificates and hostnames. A private or loopback probe requires both `allow_private = true` and an exact target in `network.private_allowlist`. Those settings continue to govern Python probes and do not enable native media capture.
+- Upgrading requires no TOML changes. Installations that relied on live silence or freeze detection will lose those signals until a qualified egress policy can enforce permitted destinations for every native DNS lookup, redirect and nested media read. Use direct off-air probes and configured thumbnail fallback for the evidence they can supply. Keep configuration and local tool paths under operator control.
 - Process cleanup has platform limits. On Windows, stopping a direct child does not provide a general guarantee that every descendant process is contained or stopped.
-- Local state and event evidence persist across cycles. Protect that directory as operational data; it reveals stream IDs and monitoring history. Temporary captures and operational process arguments may contain private source information.
+- Local state and event evidence persist across cycles. Protect that directory as operational data. It reveals stream IDs and monitoring history, and operational process arguments may contain private source information.
 - Notifications use stable event IDs and at most three delivery attempts, scheduled at 0, 30, and 120 seconds. Delivery is at-least-once: a receiver may accept a message before a connection fails, so a retry can duplicate it. SMTP acceptance or webhook success is protocol evidence, not proof a person read an alert.
 - This tool does not take over streams, restart encoders, change broadcast scenes, or operate OBS.
 

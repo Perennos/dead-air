@@ -20,7 +20,6 @@ import ssl
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tomllib
@@ -1101,75 +1100,6 @@ def inspect_sample(
     return Observation(stream.id, observed_at, status, reasons, audio, video)
 
 
-def build_capture_argv(media: ResolvedMedia, stream: StreamConfig, config: AppConfig, output: Path) -> list[str]:
-    args = [
-        "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1",
-        "-filter_threads", "1",
-    ]
-    for item in media.inputs:
-        args.extend(["-protocol_whitelist", INPUT_PROTOCOLS])
-        # Older FFmpeg builds reject unused TLS options on plain HTTP inputs.
-        if urllib.parse.urlsplit(item.url).scheme.lower() == "https":
-            args.extend(["-tls_verify", "1"])
-        args.extend(["-rw_timeout", "10000000", "-i", item.url])
-    maps: list[str] = []
-    if stream.expect_video:
-        video_index = next((i for i, item in enumerate(media.inputs) if item.kind in {"video", "muxed"}), None)
-        if video_index is not None:
-            maps.extend(["-map", f"{video_index}:v:0?"])
-    if stream.expect_audio:
-        audio_index = next((i for i, item in enumerate(media.inputs) if item.kind in {"audio", "muxed"}), None)
-        if audio_index is not None:
-            maps.extend(["-map", f"{audio_index}:a:0?"])
-    if not maps:
-        raise ValueError("RESOLVED_MEDIA_HAS_NO_EXPECTED_TRACK")
-    args.extend([
-        "-t", str(config.watch.sample_s + CAPTURE_STARTUP_S), *maps,
-        "-c", "copy", "-fs", str(config.watch.max_sample_bytes),
-        "-f", "matroska", str(output),
-    ])
-    return build_argv(config.tools.ffmpeg, *args)
-
-
-def capture_and_inspect(
-    media: ResolvedMedia,
-    stream: StreamConfig,
-    config: AppConfig,
-    *,
-    runner: Callable[..., ChildResult] = run_bounded,
-    deadline: float | None = None,
-) -> Observation:
-    """Capture a short local Matroska sample, inspect it, and remove it on exit."""
-    try:
-        with tempfile.TemporaryDirectory(prefix="dead-air-") as directory:
-            output = Path(directory) / "sample.mkv"
-            argv = build_capture_argv(media, stream, config, output)
-            timeout = _remaining(config.watch.capture_timeout_s, deadline)
-            if timeout is None:
-                return _unknown_observation(stream, "CYCLE_BUDGET_EXHAUSTED")
-            result = runner(
-                argv, timeout,
-                max_output_bytes=config.watch.max_output_bytes,
-                file_limits=((output, config.watch.max_sample_bytes),),
-            )
-            if result.timed_out or result.output_limited or result.file_limited or not result.cleanup_complete:
-                return _unknown_observation(stream, "CAPTURE_BOUNDED_FAILURE")
-            if result.launch_error or result.returncode != 0:
-                return _unknown_observation(stream, "CAPTURE_FAILED")
-            try:
-                size = output.stat().st_size
-            except OSError:
-                return _unknown_observation(stream, "CAPTURE_FILE_MISSING")
-            if size <= 0 or size >= config.watch.max_sample_bytes:
-                return _unknown_observation(stream, "CAPTURE_SIZE_INVALID")
-            return inspect_sample(
-                output, stream, config, runner=runner, deadline=deadline,
-                window_offset_s=CAPTURE_STARTUP_S,
-            )
-    except (OSError, ValueError):
-        return _unknown_observation(stream, "CAPTURE_SETUP_FAILED")
-
-
 def _parse_resolver(stdout: str, stream: StreamConfig, config: AppConfig, address_resolver: Callable[[str, int], Sequence[str]], *, deadline: float | None = None) -> tuple[ResolvedMedia | None, str | None, str | None]:
     try:
         payload = json.loads(stdout)
@@ -1272,7 +1202,6 @@ def observe_stream(
             transport=transport,
         )
 
-    media: ResolvedMedia | None = None
     if stream.source == "direct":
         timeout = _remaining(config.watch.resolver_timeout_s, deadline)
         if timeout is None:
@@ -1294,7 +1223,6 @@ def observe_stream(
                                     deadline=deadline)
         except PolicyError:
             return _unknown_observation(stream, "DIRECT_REDIRECT_REJECTED")
-        media = ResolvedMedia((MediaInput("muxed", result.final_url),))
     else:
         argv = build_ytdlp_argv(config.tools.yt_dlp, stream.url)
         timeout = _remaining(config.watch.resolver_timeout_s, deadline)
@@ -1319,8 +1247,8 @@ def observe_stream(
                 return original
             return fallback_unknown(original)
 
-    observation = capture_and_inspect(media, stream, config, runner=runner, deadline=deadline)
-    return fallback_unknown(observation)
+    # The checked Python transport cannot constrain native DNS or secondary media reads.
+    return fallback_unknown(_unknown_observation(stream, "REMOTE_CAPTURE_POLICY_UNAVAILABLE"))
 
 
 def check_cycle(
